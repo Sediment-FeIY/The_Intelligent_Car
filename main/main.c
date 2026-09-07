@@ -16,6 +16,8 @@
 // 声明变量
 float v_L, v_R;
 static const char *TAG = "MAIN";
+// 课程实测期默认 0=遥控待命（不自动走路线，避免与 cmd_vel 抢电机）；置 1 走预定路线
+static int g_run_auto_route = 0;
 /** 
  * @param beginspeed 初始速度（m/s）
  * @param endspeed  结束速度（m/s）
@@ -61,7 +63,10 @@ void app_main(void)
 
 
 // 初始化网络，连接WiFi信号
+// WiFi UDP 传输时需要连 WiFi；USB 串口传输时跳过（ros2.h 的 USE_SERIAL_TRANSPORT）
+#if !USE_SERIAL_TRANSPORT
     ESP_ERROR_CHECK(uros_network_interface_initialize());
+#endif
 
     odom_ros_init();
 
@@ -73,6 +78,8 @@ void app_main(void)
                 CONFIG_MICRO_ROS_APP_TASK_PRIO,
                 NULL);
 
+    // 预定路线默认不执行（遥控待命）；g_run_auto_route=1 时才走
+    if (g_run_auto_route) {
     float LineSpeed = 0.6f;
     float L1 = 2.5f;
     float L2 = 0.5f;
@@ -137,6 +144,7 @@ void app_main(void)
     );
 
     PidContrl(0,LineSpeed,0,L5/LineSpeed);
+    }
    if(0){
     float speed_m1, speed_m2, speed_m3, speed_m4;
     float voltage = Battery_Get_Voltage();

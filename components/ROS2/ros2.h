@@ -12,8 +12,20 @@
 #include <geometry_msgs/msg/twist.h>
 #include <nav_msgs/msg/odometry.h>
 #include <std_msgs/msg/float32_multi_array.h>
+#include <sensor_msgs/msg/imu.h>
+#include <stdbool.h>
 
-#define REMOTE_DATA_UPDATE_FREQ  100 // 远程数据更新频率（ms）
+// 断流冻结：cmd_vel 超过该时长未到则急停（ms）
+#define CMD_VEL_TIMEOUT_MS  500
+// 串口传输开关：1=USB 串口（PPT 要求，需 micro-ROS 库按 serial 编译）；0=WiFi UDP（默认可用）
+#define USE_SERIAL_TRANSPORT 0
+// 串口设备名（启用串口传输时生效，按你的 micro-ROS 组件实际情况填写）
+#define MICRO_ROS_SERIAL_DEVICE "/dev/ttyACM0"
+// 单位换算：g->m/s^2、dps->rad/s
+#define DEG_TO_RAD  (0.017453292519943295f)
+#define GRAVITY     (9.80665f)
+
+#define REMOTE_DATA_UPDATE_FREQ  20 // 20ms=50Hz，满足 /odom 与 /imu 50Hz 契约
 rcl_publisher_t pub_car_status;
 std_msgs__msg__Float32MultiArray car_status_msg;
 static const char *ROS2_TAG = "ROS2";
@@ -54,6 +66,13 @@ rcl_timer_t timer_odom;
 rcl_subscription_t twist_subscriber;
 geometry_msgs__msg__Twist twist_msg;
 
+// 标准 /imu 话题发布者（sensor_msgs/Imu，50Hz，frame=base_link）
+rcl_publisher_t publisher_imu;
+sensor_msgs__msg__Imu msg_imu;
+
+// 断流冻结：上次收到 cmd_vel 的时间（0=尚未遥控，看门狗不触发）
+volatile unsigned long g_last_cmd_vel_ms = 0;
+
 
 unsigned long long time_offset = 0;
 unsigned long prev_odom_update = 0;
@@ -69,8 +88,8 @@ car_motion_t car_motion;
 // Initializes the ROS topic information for odom
 void odom_ros_init(void)
 {
-    char* content_frame_id = "odom_frame";
-    char* content_child_frame_id = "base_footprint";
+    char* content_frame_id = "odom";
+    char* content_child_frame_id = "base_link";
     int len_namespace = strlen(ROS_NAMESPACE);
     int len_frame_id_max = len_namespace + strlen(content_frame_id) + 2;
     int len_child_frame_id_max = len_namespace + strlen(content_child_frame_id) + 2;
@@ -261,6 +280,23 @@ void timer_odom_callback(rcl_timer_t *timer, int64_t last_call_time)
         car_status_msg.data.data[7] = accel_g[2];
 
         RCSOFTCHECK(rcl_publish(&pub_car_status, &car_status_msg, NULL));
+        // 发布标准 /imu（sensor_msgs/Imu，50Hz，frame=base_link）
+        msg_imu.header.stamp.sec = time_stamp.tv_sec;
+        msg_imu.header.stamp.nanosec = time_stamp.tv_nsec;
+        msg_imu.linear_acceleration.x = (double)(accel_g[0] * GRAVITY);
+        msg_imu.linear_acceleration.y = (double)(accel_g[1] * GRAVITY);
+        msg_imu.linear_acceleration.z = (double)(accel_g[2] * GRAVITY);
+        msg_imu.angular_velocity.x = (double)(gyro_dps[0] * DEG_TO_RAD);
+        msg_imu.angular_velocity.y = (double)(gyro_dps[1] * DEG_TO_RAD);
+        msg_imu.angular_velocity.z = (double)(gyro_dps[2] * DEG_TO_RAD);
+        msg_imu.orientation_covariance[0] = -1.0;  // 无融合姿态，标记方向不可用
+        RCSOFTCHECK(rcl_publish(&publisher_imu, &msg_imu, NULL));
+
+        // 断流冻结：遥控期间超过 CMD_VEL_TIMEOUT_MS 未收到 cmd_vel 则急停
+        if (g_last_cmd_vel_ms != 0 && (now - g_last_cmd_vel_ms > CMD_VEL_TIMEOUT_MS)) {
+            Motor_Stop(STOP_BRAKE);
+            g_last_cmd_vel_ms = 0;
+        }
 
         // 原有：打印日志（保留，可新增自定义消息日志）
         // ESP_LOGI(ROS2_TAG, 
@@ -282,6 +318,7 @@ void timer_odom_callback(rcl_timer_t *timer, int64_t last_call_time)
 void twist_Callback(const void *msgin)
 {
     ESP_LOGI(ROS2_TAG, "cmd_vel:%.2f, %.2f, %.2f", twist_msg.linear.x, twist_msg.linear.y, twist_msg.angular.z);
+    g_last_cmd_vel_ms = get_millisecond();   // 记录遥控心跳，喂断流冻结看门狗
     Motion_Ctrl(twist_msg.linear.x, 0, twist_msg.angular.z);
 }
 
@@ -306,7 +343,12 @@ void micro_ros_task(void *arg)
 
     // 设置静态代理IP和端口
     // Setup static agent IP and port
+    // 传输方式：USE_SERIAL_TRANSPORT=1 走 USB 串口（PPT 要求）；0 走 WiFi UDP（默认）
+#if USE_SERIAL_TRANSPORT
+    RCCHECK(rmw_uros_options_set_serial_device(MICRO_ROS_SERIAL_DEVICE, rmw_options));
+#else
     RCCHECK(rmw_uros_options_set_udp_address(CONFIG_MICRO_ROS_AGENT_IP, ROS_AGENT_PORT, rmw_options));
+#endif
 
     // 尝试连接代理，连接成功才进入下一步。
     // Try to connect to the agent. If the connection succeeds, go to the next step.
@@ -337,7 +379,14 @@ void micro_ros_task(void *arg)
         &publisher_odom,
         &node,
         ROSIDL_GET_MSG_TYPE_SUPPORT(nav_msgs, msg, Odometry),
-        "odom_raw"));
+        "odom"));
+    // 标准姿态话题 /imu（sensor_msgs/Imu，50Hz，frame=base_link）
+    RCCHECK(rclc_publisher_init_default(
+        &publisher_imu,
+        &node,
+        ROSIDL_GET_MSG_TYPE_SUPPORT(sensor_msgs, msg, Imu),
+        "imu"));
+    msg_imu.header.frame_id = micro_ros_string_utilities_set(msg_imu.header.frame_id, "base_link");
 // 新增：创建自定义消息发布者
 RCCHECK(rclc_publisher_init_default(
     &pub_car_status,
